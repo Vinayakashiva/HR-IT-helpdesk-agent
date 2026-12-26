@@ -1,0 +1,16 @@
+services:
+  db:
+    image: postgres:16
+    environment: {POSTGRES_PASSWORD: postgres}
+    volumes: ["./init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 3s, retries: 20}
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: "postgresql://helpdesk:helpdesk@db:5432/postgres"
+      PORT: "7860"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:7860:7860"]
+    volumes: ["./README.md:/app/README.md"]
+    depends_on: {db: {condition: service_healthy}}
