@@ -28,8 +28,8 @@ STT_PROMPT = (
     "Hey. Hey assistant. HR IT helpdesk. Employee IDs E101, E102, E103. Annual leave, sick leave, "
     "parental leave, probation, remote work, VPN, MFA, password, expense claim, create ticket."
 )
-WAKE_RE = re.compile(r"\bhey\b", re.I)
-STRIP_WAKE_RE = re.compile(r"^\s*(?:hey(?:\s+assistant)?[\s,.:;!?-]*)+", re.I)
+WAKE_RE = re.compile(r"\b(?:hey|hay)\b", re.I)
+STRIP_WAKE_RE = re.compile(r"^\s*(?:(?:hey|hay)(?:\s+(?:there|assistant))?[\s,.:;!?-]*)+", re.I)
 FILLER_NOISE = frozenset({"", ".", "..", "...", "you", "you.", "thank you", "thank you.", "thanks", "thanks for watching", "thanks for watching."})
 
 KOKORO_SINGLE_VOICES = {
@@ -158,11 +158,35 @@ async def _synthesize(text: str, voice: str) -> tuple[str, str]:
     return out, "audio/mpeg"
 
 
-def _transcribe_file(path: str) -> str:
-    segments, _ = get_stt().transcribe(
-        path, language="en", initial_prompt=STT_PROMPT, vad_filter=True, beam_size=1
-    )
-    heard = " ".join(s.text.strip() for s in segments).strip()
+def _transcribe_file(path: str, *, wake_mode: bool = False) -> str:
+    # Normalize quiet browser mic audio before Whisper so soft "Hey" triggers reliably.
+    norm_path = path
+    try:
+        samples, sr = sf.read(path, dtype="float32")
+        if samples.size > 0:
+            peak = float(np.max(np.abs(samples)))
+            if 1e-4 < peak < 0.35:
+                norm_path = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
+                sf.write(norm_path, np.clip(samples * (0.5 / peak), -1.0, 1.0), sr)
+    except Exception:
+        norm_path = path
+
+    try:
+        segments, _ = get_stt().transcribe(
+            norm_path,
+            language="en",
+            initial_prompt=STT_PROMPT,
+            vad_filter=not wake_mode,
+            beam_size=1,
+        )
+        heard = " ".join(s.text.strip() for s in segments).strip()
+    finally:
+        if norm_path != path:
+            try:
+                os.remove(norm_path)
+            except OSError:
+                pass
+
     if heard.lower() in FILLER_NOISE:
         return ""
     return heard
@@ -173,12 +197,15 @@ async def process_voice_bytes(audio_bytes: bytes, mode: str, voice: str) -> dict
     try:
         with open(tmp, "wb") as f:
             f.write(audio_bytes)
-        heard = _transcribe_file(tmp)
+        heard = _transcribe_file(tmp, wake_mode=(mode != "active"))
     finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
+
+    if mode != "active":
+        print(f"[Wake STT] heard={heard!r}")
 
     if not heard:
         return {"woke": mode == "active", "heard": "", "reply": "", "audio_b64": "", "mime": "", "blocked": False}
@@ -266,10 +293,13 @@ WAVE_JS = """
 
   const INACTIVE_MS = 20000;
   const TARGET_SR = 16000;
-  const VAD_RMS = 0.018;
-  const SILENCE_MS = 750;
+  const VAD_RMS = 0.007;
+  const SILENCE_WAKE_MS = 450;
+  const SILENCE_ACTIVE_MS = 750;
   const MAX_UTT_MS = 10000;
-  const PRE_ROLL_CHUNKS = 4;
+  const PRE_ROLL_CHUNKS = 8;
+
+  let micGain = null;
 
   let preRoll = [];
   let recordingChunks = [];
@@ -451,6 +481,7 @@ WAVE_JS = """
             isSpeakingMic = true;
             uttStartAt = now;
             recordingChunks = preRoll.slice();
+            if (!active) updateBadge('CHECKING "HEY"...', 'SLEEP');
           }
           lastVoiceAt = now;
           if (active) lastActivityAt = now;
@@ -463,7 +494,8 @@ WAVE_JS = """
           }
         } else if (isSpeakingMic) {
           recordingChunks.push(down);
-          if (now - lastVoiceAt >= SILENCE_MS) {
+          const silenceLimit = active ? SILENCE_ACTIVE_MS : SILENCE_WAKE_MS;
+          if (now - lastVoiceAt >= silenceLimit) {
             const toSend = recordingChunks;
             isSpeakingMic = false;
             recordingChunks = [];
@@ -475,9 +507,12 @@ WAVE_JS = """
         }
       };
 
+      micGain = audioCtx.createGain();
+      micGain.gain.value = 0;
       micSource.connect(micAnalyser);
       micAnalyser.connect(micProc);
-      micProc.connect(audioCtx.destination);
+      micProc.connect(micGain);
+      micGain.connect(audioCtx.destination);
 
       assistantOn = true;
       active = false;
@@ -497,6 +532,7 @@ WAVE_JS = """
     busy = false;
     if (currentAudio) { try { currentAudio.pause(); } catch (_) {} currentAudio = null; }
     if (micProc) { try { micProc.disconnect(); } catch (_) {} micProc = null; }
+    if (micGain) { try { micGain.disconnect(); } catch (_) {} micGain = null; }
     if (micSource) { try { micSource.disconnect(); } catch (_) {} micSource = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
     micAnalyser = null;
